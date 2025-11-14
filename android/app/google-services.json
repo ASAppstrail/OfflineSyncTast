@@ -1,0 +1,30 @@
+{
+  "project_info": {
+    "project_number": "300468710328",
+    "firebase_url": "https://offlinesync-b14c9-default-rtdb.asia-southeast1.firebasedatabase.app",
+    "project_id": "offlinesync-b14c9",
+    "storage_bucket": "offlinesync-b14c9.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:300468710328:android:4af81a75b2f1da0ab67d4d",
+        "android_client_info": {
+          "package_name": "com.offlinestoreproject"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAKOE8bZ4XHsQK3omPLebarmdrEobujUOE"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
