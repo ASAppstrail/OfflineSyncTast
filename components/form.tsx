@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useRef } from 'react';
 import {
   View,
   Text,
@@ -15,6 +15,21 @@ import database from '@react-native-firebase/database';
 
 interface FormProps {}
 
+// This function ensures the sync function is only called once after a specified delay,
+// preventing multiple calls from rapid NetInfo events.
+const debounce = (func: Function, delay: number) => {
+  let timeoutId: ReturnType<typeof setTimeout> | null;
+  return () => {
+    if (timeoutId) {
+      clearTimeout(timeoutId);
+    }
+    timeoutId = setTimeout(() => {
+      // The original function is called without arguments
+      func();
+    }, delay);
+  };
+};
+
 const Form: React.FC<FormProps> = () => {
   const [formData, setFormData] = useState({
     name: '',
@@ -22,16 +37,19 @@ const Form: React.FC<FormProps> = () => {
     photo: '',
   });
 
+  // 🛠️ FIX 1: Use useRef for a persistent, non-rendering-triggering lock
+  const isSyncingRef = useRef(false);
+
   //first task create a table, will not run if table is already ther
   useEffect(() => {
     db.executeAsync(
       `CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT,
-      email TEXT,
-      photo TEXT,
-      sync_status INTEGER DEFAULT 0
-    );`,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT,
+        email TEXT,
+        photo TEXT,
+        sync_status INTEGER DEFAULT 0
+      );`,
     )
       .then(table => console.log('Table ready', table))
       .catch(err => console.log('Table error:', err));
@@ -40,38 +58,6 @@ const Form: React.FC<FormProps> = () => {
   const handleChange = (key: string, value: string) => {
     setFormData(prev => ({ ...prev, [key]: value }));
   };
-
-  //used executeAsync but since I am running multiple queries I would prefer db.transaction which provides Atomicity that means All parts of a database operation succeed together, or none of them do.
-  // const handleSubmit = async () => {
-  //   try {
-  //     // const check = await db.executeAsync(
-  //     //   "SELECT name FROM sqlite_master WHERE type='table' AND name='users';",
-  //     // );
-
-  //     // if (check?.rows?.length === 0) {
-  //     //   console.log('Table does not exists creating one');
-
-  //     await db.executeAsync(
-  //       `CREATE TABLE IF NOT EXISTS users (
-  //     id INTEGER PRIMARY KEY AUTOINCREMENT,
-  //     name TEXT,
-  //     email TEXT,
-  //     photo TEXT
-  //   );
-  // `,
-  //     );
-
-  //     await db.executeAsync(
-  //       'INSERT INTO users (name, email, photo) VALUES (?,?,?)',
-  //       [formData?.name, formData?.email, 'photo_placeholder'],
-  //     );
-
-  //     const result = await db.executeAsync('Select*from users');
-  //     console.log('All users:', result);
-  //   } catch (error) {
-  //     console.log('error in handleSubmit', error);
-  //   }
-  // };
 
   //this it the main function that runs when user submits the data of the form
 
@@ -86,8 +72,8 @@ const Form: React.FC<FormProps> = () => {
             email TEXT,
             photo TEXT,
             sync_status INTEGER DEFAULT 0
-      );
-    `,
+          );
+        `,
         );
 
         const insertResult = await tx.executeAsync(
@@ -95,78 +81,104 @@ const Form: React.FC<FormProps> = () => {
           [formData?.name, formData?.email, 'photo_placeholder', 0],
         );
 
+        /* insertResult contains {
+           insertId: number,   // The auto-generated ID of the inserted row
+           rowsAffected: number, 
+           rows: []            // Always empty for INSERT
+}
+ */
         localEntryId = insertResult.insertId;
-        const result = await tx.executeAsync('Select*from users');
-        console.log('All users 1:', result);
       });
 
       const InternetState = await NetInfo.fetch();
 
       if (InternetState?.isConnected) {
-        const newRef = database().ref('/users').push();
-        await newRef.set({
-          name: formData?.name,
-          email: formData?.email,
-          photo: 'photo_placeholder',
-        });
+        const query = database()
+          .ref('/users')
+          .orderByChild('userSystemID')
+          .equalTo(Number(localEntryId) ?? -1);
 
-        await db.executeAsync('UPDATE users SET sync_status = 1 WHERE id = ?', [
-          localEntryId,
-        ]);
-        const result = await db.executeAsync('select*from users');
-        console.log('All users 2:', result);
+        const snapshot = await query.once('value');
+
+        if (snapshot.exists()) {
+          console.log(
+            `User with userSystemID=${localEntryId} already exists. Skipping push.`,
+          );
+        } else {
+          const newRef = database().ref('/users').push();
+          await newRef.set({
+            userSystemID: localEntryId,
+            name: formData.name,
+            email: formData.email,
+            photo: 'photo_placeholder',
+          });
+
+          await db.executeAsync(
+            'UPDATE users SET sync_status = 1 WHERE id = ?',
+            [localEntryId],
+          );
+        }
       }
     } catch (error) {
       console.log('error in handleSubmit', error);
     }
   };
 
-  // // useEffect to delete any table in case if we want
-  // useEffect(() => {
-  //   const dropTable = async () => {
-  //     try {
-  //       await db.executeAsync('DROP TABLE IF EXISTS users');
-  //       console.log('Users table dropped');
-  //     } catch (error) {
-  //       console.log('Error dropping table:', error);
-  //     }
-  //   };
-
-  //   dropTable();
-  // }, []);
-
   useEffect(() => {
     const syncPendingUsers = async () => {
+      if (isSyncingRef.current) return;
+      isSyncingRef.current = true;
+
       try {
         const pendingUsers = await db.executeAsync(
           'Select * from users where sync_status = 0',
         );
-        console.log('Pending offline users:', pendingUsers?.rows?._array);
 
         for (let user of pendingUsers?.rows?._array ?? []) {
-          const newRef = database().ref('/users').push();
-          await newRef.set({
-            name: user?.name,
-            email: user?.email,
-            photo: user.photo,
-          });
+          const query = database()
+            .ref('/users')
+            .orderByChild('userSystemID')
+            .equalTo(Number(user?.id));
 
-          await db.executeAsync('UPDATE users SET sync_status =1 where id=?', [
-            user?.id,
-          ]);
+          const snapshot = await query.once('value');
+
+          if (!snapshot.exists()) {
+            const newRef = database().ref('/users').push();
+            await newRef.set({
+              userSystemID: user?.id,
+              name: user?.name,
+              email: user?.email,
+              photo: user?.photo,
+            });
+          }
+
+          // Important: Update status only AFTER successful Firebase check/push
+          await db.executeAsync(
+            'UPDATE users SET sync_status = 1 WHERE id = ?',
+            [user?.id],
+          );
         }
       } catch (error) {
         console.log('Error in syncPendingUsers', error);
+      } finally {
+        isSyncingRef.current = false;
       }
     };
+
+    // Debounce the sync call to prevent parallel execution from rapid NetInfo events
+    const debouncedSync = debounce(syncPendingUsers, 500);
+
     const unsubscribe = NetInfo.addEventListener(state => {
       if (state?.isConnected) {
-        syncPendingUsers();
+        debouncedSync();
       }
     });
 
-    return () => unsubscribe(); // cleanup listener
-  }, []);
+    return () => {
+      unsubscribe();
+    };
+  }, []); // Empty dependency array ensures it runs only on mount
+
   return (
     <SafeAreaView style={styles.container}>
       <View style={styles.formBox}>
